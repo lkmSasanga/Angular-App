@@ -1,0 +1,214 @@
+diff --git a/node_modules/pacote/extract.js b/node_modules/pacote/extract.js
+--- a/node_modules/pacote/extract.js
++++ b/node_modules/pacote/extract.js
+@@ -82,10 +82,8 @@
+         }
+       })
+       .then(() => {
+-        const xtractor = extractStream(spec, dest, opts)
+-        xtractor.on('error', reject)
+-        xtractor.on('close', resolve)
+-        tarStream.pipe(xtractor)
++        return extractStream(spec, dest, opts, tarStream)
++          .then(resolve, reject)
+       })
+       .catch(reject)
+   })
+diff --git a/node_modules/pacote/lib/extract-stream.js b/node_modules/pacote/lib/extract-stream.js
+--- a/node_modules/pacote/lib/extract-stream.js
++++ b/node_modules/pacote/lib/extract-stream.js
+@@ -1,25 +1,25 @@
+ 'use strict'
+ 
+-const Minipass = require('minipass')
++const { Readable, Transform } = require('node:stream')
+ const path = require('path')
+ const tar = require('tar')
+ 
+ module.exports = extractStream
+ module.exports._computeMode = computeMode
+ 
+-class Transformer extends Minipass {
++class Transformer extends Transform {
+   constructor (spec, opts) {
+     super()
+     this.spec = spec
+     this.opts = opts
+-    this.str = ''
++    this.chunks = []
+   }
+-  write (data) {
+-    this.str += data
+-    return true
++  _transform (chunk, encoding, callback) {
++    this.chunks.push(chunk)
++    callback()
+   }
+-  end () {
+-    const replaced = this.str.replace(
++  _flush (callback) {
++    const replaced = Buffer.concat(this.chunks).toString('utf8').replace(
+       /}\s*$/,
+       `\n,"_resolved": ${
+         JSON.stringify(this.opts.resolved || '')
+@@ -29,8 +29,7 @@
+         JSON.stringify(this.spec.toString())
+       }\n}`
+     )
+-    super.write(replaced)
+-    return super.end()
++    callback(null, replaced)
+   }
+ }
+ 
+@@ -41,24 +40,24 @@
+ function pkgJsonTransform (spec, opts) {
+   return entry => {
+     if (entry.path === 'package.json') {
+-      const transformed = new Transformer(spec, opts)
+-      return transformed
++      return tar.codecStream(new Transformer(spec, opts))
+     }
+   }
+ }
+ 
+-function extractStream (spec, dest, opts) {
++function extractStream (spec, dest, opts, input) {
+   opts = opts || {}
+   const sawIgnores = new Set()
+-  return tar.x({
++  return tar.extract({
++    input: Readable.wrap(input),
+     cwd: dest,
+-    filter: (name, entry) => !entry.header.type.match(/^.*link$/i),
++    filter: (name, entry) => !entry.type.match(/^.*link$/i),
+     strip: 1,
+     onwarn: msg => opts.log && opts.log.warn('tar', msg),
+     uid: opts.uid,
+     gid: opts.gid,
+     umask: opts.umask,
+-    transform: opts.resolved && pkgJsonTransform(spec, opts),
++    transform: opts.resolved ? pkgJsonTransform(spec, opts) : undefined,
+     onentry (entry) {
+       if (entry.type.toLowerCase() === 'file') {
+         entry.mode = computeMode(entry.mode, opts.fmode, opts.umask)
+diff --git a/node_modules/pacote/lib/finalize-manifest.js b/node_modules/pacote/lib/finalize-manifest.js
+--- a/node_modules/pacote/lib/finalize-manifest.js
++++ b/node_modules/pacote/lib/finalize-manifest.js
+@@ -5,14 +5,13 @@
+ const cacache = require('cacache')
+ const cacheKey = require('./util/cache-key')
+ const fetchFromManifest = require('./fetch').fromManifest
+-const finished = require('./util/finished')
+ const minimatch = require('minimatch')
+ const normalize = require('normalize-package-data')
+ const optCheck = require('./util/opt-check')
+ const path = require('path')
+-const pipe = BB.promisify(require('mississippi').pipe)
+ const ssri = require('ssri')
+ const tar = require('tar')
++const { Readable } = require('node:stream')
+ const readJson = require('./util/read-json')
+ const normalizePackageBin = require('npm-normalize-package-bin')
+ 
+@@ -145,14 +144,11 @@
+   } else {
+     opts = optCheck(opts)
+     const tarStream = fetchFromManifest(pkg, spec, opts)
+-    const extracted = needsExtract && new tar.Parse()
+     return BB.join(
+-      needsShrinkwrap && jsonFromStream('npm-shrinkwrap.json', extracted),
+-      needsManifest && jsonFromStream('package.json', extracted),
+-      needsBin && getPaths(extracted),
++      needsExtract && readArchiveMetadata(tarStream, needsShrinkwrap, needsManifest, needsBin),
+       needsHash && ssri.fromStream(tarStream, { algorithms: ['sha1', 'sha512'] }),
+-      needsExtract && pipe(tarStream, extracted),
+-      (sr, mani, paths, hash) => {
++      (metadata, hash) => {
++        const { shrinkwrap: sr, manifest: mani, paths } = metadata || {}
+         if (needsManifest && !mani) {
+           const err = new Error(`Non-registry package missing package.json: ${spec}.`)
+           err.code = 'ENOPACKAGEJSON'
+@@ -193,43 +189,20 @@
+   }
+ }
+ 
+-function jsonFromStream (filename, dataStream) {
+-  return BB.fromNode(cb => {
+-    dataStream.on('error', cb)
+-    dataStream.on('close', cb)
+-    dataStream.on('entry', entry => {
+-      const filePath = entry.header.path.replace(/[^/]+\//, '')
+-      if (filePath !== filename) {
+-        entry.resume()
+-      } else {
+-        let data = ''
+-        entry.on('error', cb)
+-        finished(entry).then(() => {
+-          try {
+-            cb(null, readJson(data))
+-          } catch (err) {
+-            cb(err)
+-          }
+-        }, err => {
+-          cb(err)
+-        })
+-        entry.on('data', d => { data += d })
+-      }
+-    })
+-  })
+-}
+-
+-function getPaths (dataStream) {
+-  return BB.fromNode(cb => {
+-    let paths = []
+-    dataStream.on('error', cb)
+-    dataStream.on('close', () => cb(null, paths))
+-    dataStream.on('entry', function handler (entry) {
+-      const filePath = entry.header.path.replace(/[^/]+\//, '')
+-      entry.resume()
+-      paths.push(filePath)
+-    })
+-  })
++async function readArchiveMetadata (stream, needsShrinkwrap, needsManifest, needsBin) {
++  const metadata = { paths: [] }
++  for await (const entry of tar.entries(Readable.wrap(stream))) {
++    const filePath = entry.path.replace(/[^/]+\//, '')
++    if (needsBin) {
++      metadata.paths.push(filePath)
++    }
++    if (needsShrinkwrap && filePath === 'npm-shrinkwrap.json' && !metadata.shrinkwrap) {
++      metadata.shrinkwrap = readJson(await entry.text())
++    } else if (needsManifest && filePath === 'package.json' && !metadata.manifest) {
++      metadata.manifest = readJson(await entry.text())
++    }
++  }
++  return metadata
+ }
+ 
+ function finalKey (pkg, spec) {
+diff --git a/node_modules/pacote/lib/util/pack-dir.js b/node_modules/pacote/lib/util/pack-dir.js
+--- a/node_modules/pacote/lib/util/pack-dir.js
++++ b/node_modules/pacote/lib/util/pack-dir.js
+@@ -1,6 +1,7 @@
+ 'use strict'
+ 
+ const BB = require('bluebird')
++const { Readable } = require('node:stream')
+ 
+ const cacache = require('cacache')
+ const cacheKey = require('./cache-key')
+@@ -34,11 +35,11 @@
+ 
+ function mkPacker (dir) {
+   return packlist({ path: dir }).then(files => {
+-    return tar.c({
++    return Readable.fromWeb(tar.create({
+       cwd: dir,
+       gzip: true,
+       portable: true,
+       prefix: 'package/'
+-    }, files)
++    }, files))
+   })
+ }
